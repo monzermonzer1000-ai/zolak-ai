@@ -19,7 +19,7 @@
 
     <!-- Main Design -->
     <link rel="stylesheet"
-          href="{{ url_for('static', filename='style.css') }}?v=37">
+          href="{{ url_for('static', filename='style.css') }}?v=38">
 
     <style>
         :root {
@@ -194,19 +194,42 @@
             <div class="composer-note"><span>زولك AI قد يخطئ، راجع المعلومات المهمة.</span><span class="composer-flag">صُنع في السودان 🇸🇩</span></div>
         </div>
 
-        <section class="voice-chat-panel" id="voiceChatPanel" role="dialog" aria-modal="true" aria-labelledby="voiceTitle" hidden>
+        <section class="voice-chat-panel" id="voiceChatPanel" role="dialog" aria-modal="true" aria-labelledby="voiceTitle" aria-describedby="voiceSubtitle" hidden>
             <div class="voice-chat-card">
-                <button class="voice-close" id="voiceCloseButton" type="button" aria-label="إنهاء وإغلاق الدردشة الصوتية">×</button>
-                <div class="voice-brand-mark">ز</div>
-                <h2 id="voiceTitle">دردشة صوتية مباشرة</h2>
-                <div class="voice-orb" aria-hidden="true"><span></span><span></span><span></span></div>
-                <p class="voice-status" id="voiceStatus" role="status" aria-live="polite">جارٍ الاتصال...</p>
-                <div class="voice-transcript" id="voiceTranscript" aria-live="polite"></div>
-                <div class="voice-controls">
-                    <button class="voice-mute" id="voiceMuteButton" type="button" aria-pressed="false">كتم الميكروفون</button>
-                    <button class="voice-end" id="voiceEndButton" type="button">إنهاء المحادثة</button>
+                <div class="voice-header">
+                    <div class="voice-brand-mark" aria-hidden="true">ز</div>
+                    <button class="voice-close" id="voiceCloseButton" type="button" aria-label="إنهاء وإغلاق الدردشة الصوتية">×</button>
                 </div>
-                <p class="voice-footnote">تحدث بصورة طبيعية، وسيجيبك زولك بصوت مباشر.</p>
+                <div class="voice-heading">
+                    <span class="voice-kicker">ZOLAK AI · LIVE AUDIO</span>
+                    <h2 id="voiceTitle">دردشة صوتية مباشرة</h2>
+                    <p class="voice-subtitle" id="voiceSubtitle">تحدث بصورة طبيعية، وسيستمع إليك زولك ويرد بصوت مباشر.</p>
+                </div>
+                <div class="voice-orb" aria-hidden="true">
+                    <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                </div>
+                <div class="voice-status-wrap">
+                    <span class="voice-status-dot" aria-hidden="true"></span>
+                    <p class="voice-status" id="voiceStatus" role="status" aria-live="polite">جاهزين نبدأ المحادثة الصوتية.</p>
+                </div>
+                <div class="voice-transcript-shell">
+                    <div class="voice-transcript-heading">
+                        <span>نص المحادثة</span>
+                        <span class="voice-live-indicator">LIVE</span>
+                    </div>
+                    <div class="voice-transcript" id="voiceTranscript" aria-live="polite"></div>
+                </div>
+                <div class="voice-controls">
+                    <button class="voice-mute" id="voiceMuteButton" type="button" aria-label="كتم الميكروفون" aria-pressed="false" disabled>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"></path></svg>
+                        <span class="voice-button-label">كتم الميكروفون</span>
+                    </button>
+                    <button class="voice-end" id="voiceEndButton" type="button">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"></path></svg>
+                        <span>إنهاء المحادثة</span>
+                    </button>
+                </div>
+                <p class="voice-footnote">اضغط كتم الميكروفون لإيقاف الإرسال مؤقتاً، أو إنهاء المحادثة لإغلاق الاتصال فوراً.</p>
             </div>
         </section>
 
@@ -216,7 +239,7 @@
 
 
 <!-- APPLICATION JAVASCRIPT -->
-<script src="{{ url_for('static', filename='app.js') }}?v=56"></script>
+<script src="{{ url_for('static', filename='app.js') }}?v=57"></script>
 
 <script>
 if ("serviceWorker" in navigator) {

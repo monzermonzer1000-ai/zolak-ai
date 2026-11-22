@@ -1,14 +1,14 @@
 "use strict";
 
-const CACHE_NAME = "zolak-ai-assets-v66";
+const CACHE_NAME = "zolak-ai-assets-v67";
 const ASSETS = [
   "/manifest.json",
-  "/static/style.css?v=37",
+  "/static/style.css?v=38",
   "/static/mobile-fixes.css?v=1",
   "/static/performance.css?v=2",
   "/static/chat-enhancements.css?v=1",
   "/static/soft-slate-theme.css?v=15",
-  "/static/app.js?v=55",
+  "/static/app.js?v=57",
   "/static/icon.svg?v=3",
 ];
 

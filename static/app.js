@@ -697,7 +697,7 @@ if (removeImageButton) removeImageButton.addEventListener("click", function () {
     pendingImageAttachment = null; renderPendingImage(); setComposerStatus("");
 });
 
-/* Live voice chat: native Gemini audio-to-audio over a short-lived token. */
+/* Live voice chat: token-locked Gemini Live audio-to-audio session. */
 const microphoneButton = document.getElementById("microphoneButton");
 const voicePanel = document.getElementById("voiceChatPanel");
 const voiceStatus = document.getElementById("voiceStatus");
@@ -710,22 +710,32 @@ let liveVoiceStream = null;
 let liveVoiceContext = null;
 let liveVoiceSource = null;
 let liveVoiceProcessor = null;
+let liveVoiceMuteGain = null;
+let liveVoiceAnalyser = null;
 let liveVoiceActive = false;
 let liveVoiceMuted = false;
 let liveVoiceSetupReady = false;
 let liveVoiceNextPlayTime = 0;
 let liveVoiceTurnComplete = false;
 let liveVoiceSetupTimer = null;
+let liveVoiceConnectTimer = null;
 let liveVoiceMicTimer = null;
+let liveVoiceFirstFrameTimer = null;
+let liveVoiceMeterFrame = 0;
+let liveVoiceAbortController = null;
 let liveVoicePlayingSources = new Set();
 let liveVoiceUserText = "";
 let liveVoiceAssistantText = "";
+let liveVoiceAudioCallbacks = 0;
+let liveVoiceFramesSent = 0;
 
 function setLiveVoiceStatus(message, state) {
     if (voiceStatus) voiceStatus.textContent = message;
     if (voicePanel) {
-        voicePanel.dataset.state = state || "idle";
-        voicePanel.querySelector(".voice-orb")?.setAttribute("data-state", state || "idle");
+        const currentState = state || "idle";
+        voicePanel.dataset.state = currentState;
+        voicePanel.setAttribute("aria-busy", String(currentState === "connecting" || currentState === "thinking"));
+        voicePanel.querySelector(".voice-orb")?.setAttribute("data-state", currentState);
     }
 }
 function showVoiceTranscript() {
@@ -734,14 +744,27 @@ function showVoiceTranscript() {
     if (liveVoiceUserText) parts.push("أنت: " + liveVoiceUserText);
     if (liveVoiceAssistantText) parts.push("زولك: " + liveVoiceAssistantText);
     voiceTranscript.textContent = parts.join("\n\n");
+    if (voicePanel) voicePanel.classList.toggle("has-transcript", parts.length > 0);
+}
+function updateVoiceMuteControl() {
+    if (!voiceMuteButton) return;
+    const label = liveVoiceMuted ? "إلغاء الكتم" : "كتم الميكروفون";
+    const labelNode = voiceMuteButton.querySelector(".voice-button-label");
+    if (labelNode) labelNode.textContent = label;
+    else voiceMuteButton.textContent = label;
+    voiceMuteButton.setAttribute("aria-label", label);
+    voiceMuteButton.setAttribute("aria-pressed", String(liveVoiceMuted));
+    voiceMuteButton.disabled = !liveVoiceActive || !liveVoiceSetupReady;
 }
 function floatToPcm16Base64(floatSamples) {
-    const pcm = new Int16Array(floatSamples.length);
+    const buffer = new ArrayBuffer(floatSamples.length * 2);
+    const view = new DataView(buffer);
     for (let i = 0; i < floatSamples.length; i++) {
         const sample = Math.max(-1, Math.min(1, floatSamples[i]));
-        pcm[i] = sample < 0 ? sample * 32768 : sample * 32767;
+        const value = sample < 0 ? sample * 32768 : sample * 32767;
+        view.setInt16(i * 2, value, true);
     }
-    const bytes = new Uint8Array(pcm.buffer);
+    const bytes = new Uint8Array(buffer);
     let binary = "";
     for (let i = 0; i < bytes.length; i += 0x8000) {
         binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
@@ -762,10 +785,13 @@ function resampleTo16k(input, inputRate) {
     }
     return output;
 }
-function playLivePcm(base64Audio) {
+function playLivePcm(base64Audio, mimeType) {
     if (!liveVoiceContext || !base64Audio) return;
+    if (liveVoiceContext.state !== "running") {
+        throw new Error("أوقف المتصفح تشغيل الصوت مؤقتاً. أعد فتح الدردشة الصوتية للسماح بتشغيل الرد.");
+    }
     const binary = atob(base64Audio);
-    const samples = new Int16Array(binary.length / 2);
+    const samples = new Int16Array(Math.floor(binary.length / 2));
     for (let i = 0; i < samples.length; i++) {
         const low = binary.charCodeAt(i * 2);
         const high = binary.charCodeAt(i * 2 + 1);
@@ -774,7 +800,9 @@ function playLivePcm(base64Audio) {
         samples[i] = value;
     }
     if (!samples.length) return;
-    const audioBuffer = liveVoiceContext.createBuffer(1, samples.length, 24000);
+    const rateMatch = String(mimeType || "").match(/rate=(\d+)/i);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+    const audioBuffer = liveVoiceContext.createBuffer(1, samples.length, sampleRate);
     const channel = audioBuffer.getChannelData(0);
     for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
     const source = liveVoiceContext.createBufferSource();
@@ -798,35 +826,141 @@ function stopLivePlayback() {
     liveVoicePlayingSources.clear();
     if (liveVoiceContext) liveVoiceNextPlayTime = liveVoiceContext.currentTime;
 }
+function stopLiveVoiceMeter() {
+    if (liveVoiceMeterFrame && window.cancelAnimationFrame) {
+        window.cancelAnimationFrame(liveVoiceMeterFrame);
+    }
+    liveVoiceMeterFrame = 0;
+    if (voicePanel) voicePanel.style.setProperty("--voice-level", "0");
+}
+function startLiveVoiceMeter() {
+    if (!liveVoiceAnalyser || !voicePanel || !window.requestAnimationFrame) return;
+    const samples = new Uint8Array(liveVoiceAnalyser.fftSize);
+    const measure = function () {
+        if (!liveVoiceActive || !liveVoiceAnalyser || !voicePanel) return;
+        liveVoiceAnalyser.getByteTimeDomainData(samples);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i++) {
+            const value = (samples[i] - 128) / 128;
+            sum += value * value;
+        }
+        const level = liveVoiceMuted ? 0 : Math.min(1, Math.sqrt(sum / samples.length) * 5.5);
+        voicePanel.style.setProperty("--voice-level", level.toFixed(3));
+        liveVoiceMeterFrame = window.requestAnimationFrame(measure);
+    };
+    measure();
+}
+function liveVoiceFriendlyError(error, stage) {
+    const name = error && error.name || "";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        return "إذن الميكروفون مرفوض. افتح إعدادات الموقع في المتصفح واسمح باستخدام الميكروفون، ثم أعد المحاولة.";
+    }
+    if (name === "SecurityError") {
+        return "المتصفح منع الوصول للميكروفون. افتح زولك من رابط HTTPS واسمح بإذن الميكروفون.";
+    }
+    if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        return "لم يتم العثور على ميكروفون في الجهاز. تأكد من توصيله أو اختر جهاز إدخال صوت صالحاً.";
+    }
+    if (name === "NotReadableError" || name === "TrackStartError") {
+        return "الميكروفون موجود لكنه مشغول أو تعذر تشغيله. أغلق التطبيقات التي تستخدمه ثم حاول مجدداً.";
+    }
+    if (name === "OverconstrainedError") {
+        return "إعدادات الميكروفون غير مدعومة في هذا الجهاز. جرّب متصفحاً أحدث أو جهاز إدخال آخر.";
+    }
+    if (stage === "audio-context") {
+        return "تعذر تشغيل نظام الصوت في المتصفح. اضغط بدء المحادثة من جديد وتأكد أن صوت الجهاز غير محظور.";
+    }
+    if (stage === "token" && name === "TypeError") {
+        return "تعذر الوصول إلى خادم زولك لتجهيز جلسة الصوت. افحص الإنترنت ثم حاول مرة أخرى.";
+    }
+    return error && error.message ? error.message : "حدث خطأ غير متوقع أثناء تشغيل الدردشة الصوتية.";
+}
+function finishLiveVoiceWithError(message) {
+    setLiveVoiceStatus(message, "error");
+    cleanupLiveVoice(false);
+}
 function startLiveMicrophone() {
-    if (!liveVoiceStream || !liveVoiceContext || !liveVoiceSocket || liveVoiceSocket.readyState !== WebSocket.OPEN) return;
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextClass) throw new Error("المتصفح لا يدعم معالجة الصوت المباشر.");
+    if (!liveVoiceActive) throw new Error("انتهت جلسة الصوت قبل تشغيل الميكروفون.");
+    if (!liveVoiceStream) throw new Error("حصل إذن الميكروفون لكن لم يصل مسار الصوت من الجهاز.");
+    if (!liveVoiceContext) throw new Error("لم يتم إنشاء نظام الصوت في المتصفح.");
+    if (liveVoiceContext.state !== "running") {
+        throw new Error("المتصفح أوقف نظام الصوت. اضغط بدء المحادثة مجدداً لتفعيله.");
+    }
+    if (!liveVoiceSocket || liveVoiceSocket.readyState !== WebSocket.OPEN) {
+        throw new Error("انقطع اتصال Gemini قبل بدء إرسال صوت الميكروفون.");
+    }
+    const audioTrack = liveVoiceStream.getAudioTracks()[0];
+    if (!audioTrack || audioTrack.readyState !== "live") {
+        throw new Error("مسار الميكروفون غير نشط. تحقق من إذن الجهاز ثم أعد المحاولة.");
+    }
+    if (typeof liveVoiceContext.createScriptProcessor !== "function") {
+        throw new Error("هذا المتصفح لا يدعم معالجة الصوت المباشر. حدّث المتصفح أو جرّب Chrome.");
+    }
     liveVoiceSource = liveVoiceContext.createMediaStreamSource(liveVoiceStream);
     liveVoiceProcessor = liveVoiceContext.createScriptProcessor(4096, 1, 1);
+    liveVoiceMuteGain = liveVoiceContext.createGain();
+    liveVoiceMuteGain.gain.value = 0;
+    liveVoiceAnalyser = liveVoiceContext.createAnalyser();
+    liveVoiceAnalyser.fftSize = 256;
     liveVoiceProcessor.onaudioprocess = function (event) {
-        if (!liveVoiceActive || liveVoiceMuted || liveVoiceSocket?.readyState !== WebSocket.OPEN) return;
-        const samples = resampleTo16k(event.inputBuffer.getChannelData(0), liveVoiceContext.sampleRate);
-        if (!samples.length) return;
-        liveVoiceSocket.send(JSON.stringify({
-            realtimeInput: {
-                audio: {
-                    data: floatToPcm16Base64(samples),
-                    mimeType: "audio/pcm;rate=16000"
+        if (!liveVoiceActive) return;
+        liveVoiceAudioCallbacks += 1;
+        if (liveVoiceAudioCallbacks === 1) {
+            clearTimeout(liveVoiceFirstFrameTimer);
+            liveVoiceFirstFrameTimer = null;
+        }
+        if (liveVoiceMuted) return;
+        const socket = liveVoiceSocket;
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+            finishLiveVoiceWithError("حصلنا إذن الميكروفون، لكن اتصال الصوت انقطع قبل إرسال الصوت. افحص الإنترنت وأعد المحاولة.");
+            return;
+        }
+        try {
+            const samples = resampleTo16k(event.inputBuffer.getChannelData(0), liveVoiceContext.sampleRate);
+            if (!samples.length) return;
+            socket.send(JSON.stringify({
+                realtimeInput: {
+                    audio: {
+                        data: floatToPcm16Base64(samples),
+                        mimeType: "audio/pcm;rate=16000"
+                    }
                 }
+            }));
+            liveVoiceFramesSent += 1;
+            if (liveVoiceFramesSent === 1) {
+                setLiveVoiceStatus("الميكروفون يرسل الصوت الآن... سامعك", "listening");
             }
-        }));
+        } catch (error) {
+            finishLiveVoiceWithError("تعذر إرسال صوت الميكروفون: " + liveVoiceFriendlyError(error, "audio"));
+        }
     };
     liveVoiceSource.connect(liveVoiceProcessor);
-    liveVoiceProcessor.connect(liveVoiceContext.destination);
+    liveVoiceProcessor.connect(liveVoiceMuteGain);
+    liveVoiceMuteGain.connect(liveVoiceContext.destination);
+    liveVoiceSource.connect(liveVoiceAnalyser);
+    liveVoiceFirstFrameTimer = setTimeout(function () {
+        if (liveVoiceActive && liveVoiceAudioCallbacks === 0) {
+            finishLiveVoiceWithError("الميكروفون أخذ الإذن لكن المتصفح لم يلتقط أي إطار صوت. افحص إعدادات الصوت أو جرّب Chrome ثم أعد المحاولة.");
+        }
+    }, 8000);
+    startLiveVoiceMeter();
 }
 function cleanupLiveVoice(closePanel) {
     clearTimeout(liveVoiceSetupTimer);
+    clearTimeout(liveVoiceConnectTimer);
     clearTimeout(liveVoiceMicTimer);
+    clearTimeout(liveVoiceFirstFrameTimer);
     liveVoiceSetupTimer = null;
+    liveVoiceConnectTimer = null;
     liveVoiceMicTimer = null;
+    liveVoiceFirstFrameTimer = null;
+    if (liveVoiceAbortController) {
+        try { liveVoiceAbortController.abort(); } catch (_) {}
+        liveVoiceAbortController = null;
+    }
     liveVoiceActive = false;
     liveVoiceSetupReady = false;
+    stopLiveVoiceMeter();
     if (liveVoiceProcessor) {
         liveVoiceProcessor.onaudioprocess = null;
         try { liveVoiceProcessor.disconnect(); } catch (_) {}
@@ -835,6 +969,14 @@ function cleanupLiveVoice(closePanel) {
     if (liveVoiceSource) {
         try { liveVoiceSource.disconnect(); } catch (_) {}
         liveVoiceSource = null;
+    }
+    if (liveVoiceMuteGain) {
+        try { liveVoiceMuteGain.disconnect(); } catch (_) {}
+        liveVoiceMuteGain = null;
+    }
+    if (liveVoiceAnalyser) {
+        try { liveVoiceAnalyser.disconnect(); } catch (_) {}
+        liveVoiceAnalyser = null;
     }
     if (liveVoiceStream) {
         liveVoiceStream.getTracks().forEach(function (track) { track.stop(); });
@@ -845,25 +987,30 @@ function cleanupLiveVoice(closePanel) {
         liveVoiceSocket = null;
         try { socket.close(1000, "User ended voice chat"); } catch (_) {}
     }
+    stopLivePlayback();
     if (liveVoiceContext) {
         const context = liveVoiceContext;
         liveVoiceContext = null;
-        try { context.close(); } catch (_) {}
+        try { context.close().catch(function () {}); } catch (_) {}
     }
-    stopLivePlayback();
     liveVoiceNextPlayTime = 0;
     liveVoiceTurnComplete = false;
     liveVoiceMuted = false;
-    if (voiceMuteButton) {
-        voiceMuteButton.textContent = "كتم الميكروفون";
-        voiceMuteButton.setAttribute("aria-pressed", "false");
-    }
+    liveVoiceAudioCallbacks = 0;
+    liveVoiceFramesSent = 0;
+    updateVoiceMuteControl();
     if (microphoneButton) {
         microphoneButton.disabled = false;
         microphoneButton.classList.remove("is-live");
         microphoneButton.setAttribute("aria-pressed", "false");
     }
-    if (closePanel && voicePanel) voicePanel.hidden = true;
+    if (voiceEndButton) voiceEndButton.disabled = false;
+    if (closePanel && voicePanel) {
+        voicePanel.hidden = true;
+        voicePanel.dataset.state = "idle";
+        voicePanel.setAttribute("aria-busy", "false");
+        if (microphoneButton) microphoneButton.focus();
+    }
 }
 function endLiveVoiceChat() {
     cleanupLiveVoice(true);
@@ -887,173 +1034,218 @@ async function startLiveVoiceChat() {
     }
 
     liveVoiceActive = true;
+    liveVoiceMuted = false;
+    liveVoiceSetupReady = false;
+    liveVoiceAudioCallbacks = 0;
+    liveVoiceFramesSent = 0;
     liveVoiceUserText = "";
     liveVoiceAssistantText = "";
     liveVoiceNextPlayTime = 0;
     if (voiceTranscript) voiceTranscript.textContent = "";
+    voicePanel.classList.remove("has-transcript");
     voicePanel.hidden = false;
-    setLiveVoiceStatus("جارٍ تجهيز الاتصال الصوتي...", "connecting");
+    setLiveVoiceStatus("بنجهّز الميكروفون ونطلب إذنه من المتصفح...", "connecting");
     if (microphoneButton) {
         microphoneButton.disabled = true;
         microphoneButton.classList.add("is-live");
         microphoneButton.setAttribute("aria-pressed", "true");
     }
+    updateVoiceMuteControl();
+    if (voiceEndButton) voiceEndButton.disabled = false;
+    if (voiceCloseButton) voiceCloseButton.disabled = false;
+    if (voiceCloseButton) voiceCloseButton.focus();
 
     try {
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) throw new Error("المتصفح لا يدعم واجهة الصوت Web Audio.");
         liveVoiceContext = new AudioContextClass();
-        await liveVoiceContext.resume();
+        const resumePromise = liveVoiceContext.resume().catch(function (error) {
+            throw new Error(liveVoiceFriendlyError(error, "audio-context"));
+        });
 
+        const micPromise = navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        }).then(function (stream) {
+            if (!liveVoiceActive) {
+                stream.getTracks().forEach(function (track) { track.stop(); });
+                return null;
+            }
+            return stream;
+        });
+        const micTimeout = new Promise(function (_, reject) {
+            liveVoiceMicTimer = setTimeout(function () {
+                reject(new Error("لم يرد المتصفح على نافذة إذن الميكروفون خلال 20 ثانية. افتح إعدادات الموقع واسمح بالميكروفون ثم أعد المحاولة."));
+            }, 20000);
+        });
+        await resumePromise;
+        if (!liveVoiceActive) return;
+        liveVoiceStream = await Promise.race([micPromise, micTimeout]);
+        clearTimeout(liveVoiceMicTimer);
+        liveVoiceMicTimer = null;
+        if (!liveVoiceActive) return;
+        const audioTrack = liveVoiceStream && liveVoiceStream.getAudioTracks()[0];
+        if (!audioTrack || audioTrack.readyState !== "live") {
+            throw new Error("لم يصل صوت من الميكروفون. افحص الميكروفون وإذن المتصفح ثم أعد المحاولة.");
+        }
+        audioTrack.addEventListener("ended", function () {
+            if (liveVoiceActive) {
+                finishLiveVoiceWithError("انقطع الميكروفون أو سُحب الإذن أثناء المحادثة. اسمح بالميكروفون ثم أعد الاتصال.");
+            }
+        }, { once: true });
+        setLiveVoiceStatus("تم تفعيل الميكروفون. بنتصل بخدمة Gemini الآن...", "connecting");
+
+        liveVoiceAbortController = new AbortController();
         const tokenResponse = await fetch("/api/live-token", {
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ conversation_id: currentConversationId })
+            body: JSON.stringify({ conversation_id: currentConversationId }),
+            signal: liveVoiceAbortController.signal
         });
-        if (tokenResponse.status === 401) {
-            cleanupLiveVoice(true);
-            window.location.href = "/login";
-            return;
-        }
+        if (!liveVoiceActive) return;
         const tokenData = await tokenResponse.json().catch(function () { return {}; });
+        if (!liveVoiceActive) return;
+        if (tokenResponse.status === 401) {
+            throw new Error("انتهت جلسة تسجيل الدخول. سجّل الدخول مرة أخرى ثم جرّب الدردشة الصوتية.");
+        }
         if (!tokenResponse.ok || !tokenData.token) {
-            throw new Error(tokenData.error || "تعذر بدء الدردشة الصوتية.");
+            throw new Error(tokenData.error || "تعذر تجهيز رمز جلسة الصوت من خادم زولك.");
         }
 
-        const modelName = String(tokenData.model || "gemini-3.8-live").replace(/^models\//, "");
         const socketUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=" + encodeURIComponent(tokenData.token);
-        liveVoiceSocket = new WebSocket(socketUrl);
+        const socket = new WebSocket(socketUrl);
+        liveVoiceSocket = socket;
+        liveVoiceConnectTimer = setTimeout(function () {
+            if (liveVoiceActive && socket.readyState === WebSocket.CONNECTING) {
+                finishLiveVoiceWithError("لم يكتمل الاتصال الآمن بخدمة Gemini خلال 15 ثانية. افحص الإنترنت أو إعدادات الشبكة ثم حاول مجدداً.");
+            }
+        }, 15000);
 
-        liveVoiceSocket.onopen = function () {
-            if (!liveVoiceActive || !liveVoiceSocket) return;
-            // The complete setup is locked into the ephemeral token on the server.
-            // Send the required first setup frame; Google uses the token's setup config.
-            liveVoiceSocket.send(JSON.stringify({ setup: {} }));
-            setLiveVoiceStatus("اتصلنا بخدمة Gemini؛ في انتظار جاهزية الجلسة...", "connecting");
-            clearTimeout(liveVoiceSetupTimer);
-            liveVoiceSetupTimer = setTimeout(function () {
-                if (liveVoiceActive && !liveVoiceSetupReady) {
-                    setLiveVoiceStatus("اتصال Gemini تم، لكن لم تصل رسالة جاهزية الجلسة خلال 15 ثانية. غالباً النموذج أو صلاحية الجلسة رفضت الإعداد. حاول لاحقاً.", "error");
-                    cleanupLiveVoice(false);
-                }
-            }, 15000);
+        socket.onopen = function () {
+            if (!liveVoiceActive || liveVoiceSocket !== socket) return;
+            clearTimeout(liveVoiceConnectTimer);
+            liveVoiceConnectTimer = null;
+            try {
+                // The complete setup is locked into the one-use server token.
+                socket.send(JSON.stringify({ setup: {} }));
+                setLiveVoiceStatus("اتصلنا بخدمة Gemini. بننتظر تأكيد جاهزية الجلسة...", "connecting");
+                clearTimeout(liveVoiceSetupTimer);
+                liveVoiceSetupTimer = setTimeout(function () {
+                    if (liveVoiceActive && !liveVoiceSetupReady) {
+                        finishLiveVoiceWithError("تم الاتصال بخدمة Gemini لكن لم تصل إشارة جاهزية الجلسة خلال 20 ثانية. قد تكون صلاحية النموذج أو إعداد الجلسة مرفوضة.");
+                    }
+                }, 20000);
+            } catch (error) {
+                finishLiveVoiceWithError("فشل إرسال إعداد جلسة الصوت: " + liveVoiceFriendlyError(error, "websocket"));
+            }
         };
 
-        liveVoiceSocket.onmessage = async function (event) {
+        socket.onmessage = async function (event) {
+            if (!liveVoiceActive || liveVoiceSocket !== socket) return;
             let packet;
             try { packet = JSON.parse(event.data); } catch (_) { return; }
             if (packet.setupComplete) {
+                if (liveVoiceSetupReady) return;
                 liveVoiceSetupReady = true;
                 clearTimeout(liveVoiceSetupTimer);
-                setLiveVoiceStatus("خدمة Gemini جاهزة. بنطلب إذن الميكروفون الآن...", "connecting");
+                liveVoiceSetupTimer = null;
                 try {
-                    const micPromise = navigator.mediaDevices.getUserMedia({
-                        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-                    }).then(function (stream) {
-                        if (!liveVoiceActive) {
-                            stream.getTracks().forEach(function (track) { track.stop(); });
-                            throw new Error("تم إيقاف طلب الميكروفون.");
-                        }
-                        return stream;
-                    });
-                    const micTimeout = new Promise(function (_, reject) {
-                        liveVoiceMicTimer = setTimeout(function () {
-                            reject(new Error("المتصفح لم يرد على طلب الميكروفون. راجع إذن الميكروفون في إعدادات الموقع."));
-                        }, 12000);
-                    });
-                    liveVoiceStream = await Promise.race([micPromise, micTimeout]);
-                    clearTimeout(liveVoiceMicTimer);
-                    liveVoiceMicTimer = null;
-                    if (!liveVoiceActive) {
-                        liveVoiceStream.getTracks().forEach(function (track) { track.stop(); });
-                        liveVoiceStream = null;
-                        return;
+                    if (!liveVoiceContext || liveVoiceContext.state === "closed") {
+                        throw new Error("أُغلق نظام الصوت في المتصفح قبل بدء الميكروفون.");
                     }
-                    const audioTrack = liveVoiceStream.getAudioTracks()[0];
-                    if (!audioTrack) throw new Error("لم يتم العثور على مسار صوت من الميكروفون.");
-                    audioTrack.addEventListener("ended", function () {
-                        if (liveVoiceActive) {
-                            setLiveVoiceStatus("انقطع الميكروفون أو سُحب الإذن أثناء المحادثة.", "error");
-                            cleanupLiveVoice(false);
-                        }
-                    }, { once: true });
+                    if (liveVoiceContext.state !== "running") await liveVoiceContext.resume();
+                    if (!liveVoiceActive || liveVoiceSocket !== socket) return;
+                    if (socket.readyState !== WebSocket.OPEN) {
+                        throw new Error("انقطع اتصال Gemini قبل تشغيل التقاط الصوت.");
+                    }
                     startLiveMicrophone();
-                    setLiveVoiceStatus("سامعك الآن... اتكلم براحتك", "listening");
+                    updateVoiceMuteControl();
+                    setLiveVoiceStatus("الميكروفون جاهز. اتكلم براحتك...", "listening");
                 } catch (error) {
-                    clearTimeout(liveVoiceMicTimer);
-                    liveVoiceMicTimer = null;
-                    const denied = error && (error.name === "NotAllowedError" || error.name === "PermissionDeniedError" || error.name === "SecurityError");
-                    setLiveVoiceStatus(denied
-                        ? "إذن الميكروفون مرفوض. افتح إعدادات الموقع واسمح باستخدام الميكروفون."
-                        : (error.message || "تعذر تشغيل الميكروفون. تأكد أنه غير مستخدم بواسطة تطبيق آخر."), "error");
-                    cleanupLiveVoice(false);
+                    finishLiveVoiceWithError("وصل تأكيد Gemini، لكن فشل تشغيل الميكروفون: " + liveVoiceFriendlyError(error, "microphone"));
                 }
                 return;
             }
             if (packet.error) {
-                clearTimeout(liveVoiceSetupTimer);
                 const detail = packet.error.message || packet.error.status || "خدمة الصوت أرسلت خطأ أثناء إعداد الجلسة.";
-                setLiveVoiceStatus("Gemini رفض إعداد الجلسة: " + detail, "error");
-                cleanupLiveVoice(false);
+                finishLiveVoiceWithError("Gemini رفض إعداد الجلسة: " + detail);
                 return;
             }
             const content = packet.serverContent;
             if (!content) return;
-            if (content.interrupted) {
-                stopLivePlayback();
-                setLiveVoiceStatus("سامعك الآن...", "listening");
-            }
-            if (content.inputTranscription?.text) {
-                appendVoiceText("user", content.inputTranscription.text);
-                setLiveVoiceStatus("وصل كلامك لزولك...", "thinking");
-            }
-            if (content.outputTranscription?.text) {
-                appendVoiceText("assistant", content.outputTranscription.text);
-                setLiveVoiceStatus("زولك بيتكلم معاك...", "speaking");
-            }
-            const parts = content.modelTurn?.parts || [];
-            for (const part of parts) {
-                const audioData = part.inlineData?.data || part.inline_data?.data;
-                if (audioData) playLivePcm(audioData);
-            }
-            if (content.turnComplete) {
-                liveVoiceTurnComplete = true;
-                if (!content.outputTranscription?.text && liveVoiceAssistantText) showVoiceTranscript();
-                if (liveVoicePlayingSources.size === 0) {
-                    setLiveVoiceStatus("سامعك الآن... اتكلم براحتك", "listening");
+            try {
+                if (content.interrupted) {
+                    stopLivePlayback();
+                    setLiveVoiceStatus("سامعك الآن...", "listening");
                 }
+                if (content.inputTranscription?.text) {
+                    appendVoiceText("user", content.inputTranscription.text);
+                    if (liveVoiceMuted) setLiveVoiceStatus("الميكروفون مكتوم.", "muted");
+                    else setLiveVoiceStatus("وصل كلامك لزولك...", "thinking");
+                }
+                if (content.outputTranscription?.text) {
+                    appendVoiceText("assistant", content.outputTranscription.text);
+                    setLiveVoiceStatus("زولك بيتكلم معاك...", "speaking");
+                }
+                const parts = content.modelTurn?.parts || [];
+                for (const part of parts) {
+                    const audioData = part.inlineData?.data || part.inline_data?.data;
+                    if (audioData) {
+                        const audioMimeType = part.inlineData?.mimeType || part.inline_data?.mime_type || "";
+                        playLivePcm(audioData, audioMimeType);
+                    }
+                }
+                if (content.turnComplete) {
+                    liveVoiceTurnComplete = true;
+                    if (liveVoicePlayingSources.size === 0) {
+                        setLiveVoiceStatus(liveVoiceMuted ? "الميكروفون مكتوم." : "سامعك الآن... اتكلم براحتك", liveVoiceMuted ? "muted" : "listening");
+                    }
+                }
+            } catch (error) {
+                finishLiveVoiceWithError("وصل رد الصوت لكن تعذر تشغيله: " + liveVoiceFriendlyError(error, "playback"));
             }
         };
-        liveVoiceSocket.onerror = function () {
-            if (!liveVoiceActive) return;
-            setLiveVoiceStatus("تعذر إنشاء اتصال آمن مع Gemini Live. افحص الشبكة أو صلاحية مفتاح Gemini.", "error");
-            cleanupLiveVoice(false);
+        socket.onerror = function () {
+            if (!liveVoiceActive || liveVoiceSocket !== socket) return;
+            finishLiveVoiceWithError("تعذر إنشاء اتصال آمن مع Gemini Live. افحص الإنترنت أو صلاحية مفتاح Gemini.");
         };
-        liveVoiceSocket.onclose = function (event) {
-            if (!liveVoiceActive) return;
-            clearTimeout(liveVoiceSetupTimer);
+        socket.onclose = function (event) {
+            if (!liveVoiceActive || liveVoiceSocket !== socket) return;
             const reason = (event.reason || "").trim();
             const message = event.code === 1008
-                ? "Gemini رفض الجلسة (1008)." + (reason ? " السبب: " + reason : " تحقق من النموذج وصلاحية الرمز.")
+                ? "Gemini رفض الجلسة (1008)." + (reason ? " السبب: " + reason : " تحقق من النموذج أو صلاحية الرمز.")
                 : "انقطع اتصال Gemini (رمز " + event.code + ")." + (reason ? " السبب: " + reason : " تحقق من الإنترنت وحاول مجدداً.");
-            setLiveVoiceStatus(message, "error");
-            cleanupLiveVoice(false);
+            finishLiveVoiceWithError(message);
         };
     } catch (error) {
+        if (!liveVoiceActive) return;
         console.error("Live voice chat error:", error);
-        setLiveVoiceStatus(error.message || "تعذر تشغيل الدردشة الصوتية.", "error");
-        cleanupLiveVoice(false);
+        const stage = !liveVoiceStream ? "microphone" : (!liveVoiceSocket ? "token" : "connection");
+        finishLiveVoiceWithError(liveVoiceFriendlyError(error, stage));
     }
 }
 if (microphoneButton) microphoneButton.addEventListener("click", startLiveVoiceChat);
 if (voiceEndButton) voiceEndButton.addEventListener("click", endLiveVoiceChat);
 if (voiceCloseButton) voiceCloseButton.addEventListener("click", endLiveVoiceChat);
 if (voiceMuteButton) voiceMuteButton.addEventListener("click", function () {
-    if (!liveVoiceActive) return;
+    if (!liveVoiceActive || !liveVoiceSetupReady) return;
     liveVoiceMuted = !liveVoiceMuted;
-    voiceMuteButton.textContent = liveVoiceMuted ? "تشغيل الميكروفون" : "كتم الميكروفون";
-    voiceMuteButton.setAttribute("aria-pressed", String(liveVoiceMuted));
-    setLiveVoiceStatus(liveVoiceMuted ? "الميكروفون مكتوم. اضغط تشغيل الميكروفون للمتابعة." : "سامعك الآن... اتكلم براحتك", liveVoiceMuted ? "muted" : "listening");
+    if (liveVoiceStream) {
+        liveVoiceStream.getAudioTracks().forEach(function (track) {
+            track.enabled = !liveVoiceMuted;
+        });
+    }
+    updateVoiceMuteControl();
+    setLiveVoiceStatus(
+        liveVoiceMuted ? "الميكروفون مكتوم. اضغط إلغاء الكتم للمتابعة." : "الميكروفون يعمل. اتكلم براحتك...",
+        liveVoiceMuted ? "muted" : "listening"
+    );
+});
+if (voicePanel) voicePanel.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !voicePanel.hidden) {
+        event.preventDefault();
+        endLiveVoiceChat();
+    }
 });
 
 const composerInner = document.querySelector(".composer-inner");
