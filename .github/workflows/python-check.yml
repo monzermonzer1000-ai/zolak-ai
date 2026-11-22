@@ -192,7 +192,7 @@ jobs:
           live_payload = token_request_capture["payload"]
           assert set(live_payload) == {"uses", "expireTime", "newSessionExpireTime", "fieldMask", "bidiGenerateContentSetup"}, live_payload
           assert live_payload["uses"] == 1
-          assert live_payload["fieldMask"] == "model"
+          assert live_payload["fieldMask"] == ""
           assert live_payload["bidiGenerateContentSetup"]["model"] == "models/gemini-3.8-live"
           assert live_payload["expireTime"].endswith("Z")
           assert live_payload["newSessionExpireTime"].endswith("Z")
