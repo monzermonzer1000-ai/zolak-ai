@@ -74,7 +74,7 @@ jobs:
           assert "/static/performance.css?v=2" in home_html
           assert "/static/style.css?v=38" in home_html
           assert "/static/soft-slate-theme.css?v=" in home_html
-          assert "/static/app.js?v=57" in home_html
+          assert "/static/app.js?v=58" in home_html
           assert 'id="voiceChatPanel"' in home_html
           assert 'id="microphoneButton"' in home_html
           assert 'id="voiceMuteButton"' in home_html
@@ -96,6 +96,14 @@ jobs:
           assert "liveVoiceFirstFrameTimer" in sidebar_js
           assert "liveVoiceAudioCallbacks" in sidebar_js
           assert "liveVoiceFriendlyError" in sidebar_js
+          assert "liveVoiceResponseTimer" in sidebar_js
+          assert "liveVoiceSpeechEndTimer" in sidebar_js
+          assert "armLiveVoiceResponseWatchdog" in sidebar_js
+          assert "clearLiveVoiceResponseWatchdog" in sidebar_js
+          assert "noteLiveVoiceSpeech(inputSamples)" in sidebar_js
+          assert "وصل صوتك، زولك بيجهّز الرد..." in sidebar_js
+          cleanup_source = sidebar_js.split("function cleanupLiveVoice(", 1)[1].split("function endLiveVoiceChat(", 1)[0]
+          assert "clearLiveVoiceResponseWatchdog();" in cleanup_source
           assert "bindZolakSidebarControls" in sidebar_js
           assert "function handleNewChatClick" in sidebar_js
           assert "function handleClearHistoryClick" in sidebar_js
@@ -122,8 +130,8 @@ jobs:
           assert "backdrop-filter:none!important" in sidebar_css
           assert "background:#fff!important" in sidebar_css
           assert "theme-dark" in sidebar_css
-          assert 'const CACHE_NAME = "zolak-ai-assets-v67"' in service_worker
-          assert '"/static/app.js?v=57"' in service_worker
+          assert 'const CACHE_NAME = "zolak-ai-assets-v68"' in service_worker
+          assert '"/static/app.js?v=58"' in service_worker
           assert client.get("/static/mobile-fixes.css").status_code == 200
           performance_css = client.get("/static/performance.css").get_data(as_text=True)
           assert "backdrop-filter: none" in performance_css
@@ -560,7 +568,7 @@ jobs:
           assert "sudan-flag-background.jpg" not in home_source + login_source + css_source + performance_source
           assert "filename='style.css') }}?v=38" in home_source
           assert "filename='performance.css') }}?v=2" in home_source
-          assert "filename='app.js') }}?v=57" in home_source
+          assert "filename='app.js') }}?v=58" in home_source
           assert 'id="composerVoice"' not in home_source
           assert "composerVoice" not in app_source
           assert "filename='chat-enhancements.css') }}?v=1" in home_source

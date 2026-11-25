@@ -721,6 +721,9 @@ let liveVoiceSetupTimer = null;
 let liveVoiceConnectTimer = null;
 let liveVoiceMicTimer = null;
 let liveVoiceFirstFrameTimer = null;
+let liveVoiceResponseTimer = null;
+let liveVoiceSpeechEndTimer = null;
+let liveVoiceAwaitingResponse = false;
 let liveVoiceMeterFrame = 0;
 let liveVoiceAbortController = null;
 let liveVoicePlayingSources = new Set();
@@ -787,6 +790,7 @@ function resampleTo16k(input, inputRate) {
 }
 function playLivePcm(base64Audio, mimeType) {
     if (!liveVoiceContext || !base64Audio) return;
+    clearLiveVoiceResponseWatchdog();
     if (liveVoiceContext.state !== "running") {
         throw new Error("أوقف المتصفح تشغيل الصوت مؤقتاً. أعد فتح الدردشة الصوتية للسماح بتشغيل الرد.");
     }
@@ -879,6 +883,42 @@ function finishLiveVoiceWithError(message) {
     setLiveVoiceStatus(message, "error");
     cleanupLiveVoice(false);
 }
+function clearLiveVoiceResponseWatchdog() {
+    clearTimeout(liveVoiceResponseTimer);
+    clearTimeout(liveVoiceSpeechEndTimer);
+    liveVoiceResponseTimer = null;
+    liveVoiceSpeechEndTimer = null;
+    liveVoiceAwaitingResponse = false;
+}
+function armLiveVoiceResponseWatchdog() {
+    if (!liveVoiceActive || liveVoiceMuted || !liveVoiceSetupReady) return;
+    liveVoiceAwaitingResponse = true;
+    clearTimeout(liveVoiceResponseTimer);
+    liveVoiceResponseTimer = setTimeout(function () {
+        if (liveVoiceActive && liveVoiceAwaitingResponse && !liveVoiceMuted) {
+            finishLiveVoiceWithError("الميكروفون يلتقط صوتك، لكن ما وصل رد من Gemini Live خلال 20 ثانية. قد تكون خدمة الصوت مشغولة أو تواجه مشكلة مؤقتة. استخدم الدردشة النصية أو أعد الاتصال لاحقاً.");
+        }
+    }, 20000);
+}
+function noteLiveVoiceSpeech(inputSamples) {
+    if (!liveVoiceActive || liveVoiceMuted || !liveVoiceSetupReady || !inputSamples || !inputSamples.length) return;
+    let squareSum = 0;
+    for (let i = 0; i < inputSamples.length; i++) {
+        squareSum += inputSamples[i] * inputSamples[i];
+    }
+    const rms = Math.sqrt(squareSum / inputSamples.length);
+    if (rms < 0.012) return;
+    if (voicePanel && voicePanel.dataset.state === "thinking") {
+        setLiveVoiceStatus("سامعك الآن... اتكلم براحتك", "listening");
+    }
+    armLiveVoiceResponseWatchdog();
+    clearTimeout(liveVoiceSpeechEndTimer);
+    liveVoiceSpeechEndTimer = setTimeout(function () {
+        if (liveVoiceActive && liveVoiceAwaitingResponse && !liveVoiceMuted) {
+            setLiveVoiceStatus("وصل صوتك، زولك بيجهّز الرد...", "thinking");
+        }
+    }, 900);
+}
 function startLiveMicrophone() {
     if (!liveVoiceActive) throw new Error("انتهت جلسة الصوت قبل تشغيل الميكروفون.");
     if (!liveVoiceStream) throw new Error("حصل إذن الميكروفون لكن لم يصل مسار الصوت من الجهاز.");
@@ -916,7 +956,9 @@ function startLiveMicrophone() {
             return;
         }
         try {
-            const samples = resampleTo16k(event.inputBuffer.getChannelData(0), liveVoiceContext.sampleRate);
+            const inputSamples = event.inputBuffer.getChannelData(0);
+    noteLiveVoiceSpeech(inputSamples);
+    const samples = resampleTo16k(inputSamples, liveVoiceContext.sampleRate);
             if (!samples.length) return;
             socket.send(JSON.stringify({
                 realtimeInput: {
@@ -950,6 +992,7 @@ function cleanupLiveVoice(closePanel) {
     clearTimeout(liveVoiceConnectTimer);
     clearTimeout(liveVoiceMicTimer);
     clearTimeout(liveVoiceFirstFrameTimer);
+    clearLiveVoiceResponseWatchdog();
     liveVoiceSetupTimer = null;
     liveVoiceConnectTimer = null;
     liveVoiceMicTimer = null;
@@ -1038,6 +1081,7 @@ async function startLiveVoiceChat() {
     liveVoiceSetupReady = false;
     liveVoiceAudioCallbacks = 0;
     liveVoiceFramesSent = 0;
+    clearLiveVoiceResponseWatchdog();
     liveVoiceUserText = "";
     liveVoiceAssistantText = "";
     liveVoiceNextPlayTime = 0;
@@ -1171,10 +1215,15 @@ async function startLiveVoiceChat() {
                 finishLiveVoiceWithError("Gemini رفض إعداد الجلسة: " + detail);
                 return;
             }
+            const voiceActivity = packet.voiceActivity || packet.voice_activity;
+            const voiceActivityType = voiceActivity && (voiceActivity.type || voiceActivity.activityType);
+            if (voiceActivityType === "ACTIVITY_START") armLiveVoiceResponseWatchdog();
+
             const content = packet.serverContent;
             if (!content) return;
             try {
                 if (content.interrupted) {
+                    clearLiveVoiceResponseWatchdog();
                     stopLivePlayback();
                     setLiveVoiceStatus("سامعك الآن...", "listening");
                 }
@@ -1184,6 +1233,7 @@ async function startLiveVoiceChat() {
                     else setLiveVoiceStatus("وصل كلامك لزولك...", "thinking");
                 }
                 if (content.outputTranscription?.text) {
+                    clearLiveVoiceResponseWatchdog();
                     appendVoiceText("assistant", content.outputTranscription.text);
                     setLiveVoiceStatus("زولك بيتكلم معاك...", "speaking");
                 }
